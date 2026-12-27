@@ -31,9 +31,29 @@ type InstrumentedPackage struct {
 	NoTests          bool                // true when the package has no test files (no binary is built)
 	Reached          map[int]bool        // 1-based CheckIDs reached during VerifyBaseline; nil if not recorded
 	Baseline         map[int]BaselineHit // rich per-ID runtime telemetry from VerifyBaseline; nil if unavailable
+	ValidTests       map[string]bool     // AST-verified runnable top-level Test*/Fuzz*/Example* functions; nil if unknown
+	CheckRoutes      map[int]CheckRoute  // per-ID baseline test routes from VerifyBaseline; nil if unavailable
 	BaselineDuration time.Duration       // wall-clock duration of VerifyBaseline for this package
 	TempDir          string
 	OverlayPath      string
+
+	brokenMu     sync.Mutex
+	brokenRoutes map[string]bool
+}
+
+func (p *InstrumentedPackage) isRouteBroken(regex string) bool {
+	p.brokenMu.Lock()
+	defer p.brokenMu.Unlock()
+	return p.brokenRoutes[regex]
+}
+
+func (p *InstrumentedPackage) markRouteBroken(regex string) {
+	p.brokenMu.Lock()
+	defer p.brokenMu.Unlock()
+	if p.brokenRoutes == nil {
+		p.brokenRoutes = make(map[string]bool)
+	}
+	p.brokenRoutes[regex] = true
 }
 
 type helperSpec struct {
@@ -62,23 +82,72 @@ func (e *Engine) InstrumentAll(points []CheckPoint) (map[string]*InstrumentedPac
 		importPaths = append(importPaths, importPath)
 	}
 	sort.Strings(importPaths)
-	for _, importPath := range importPaths {
+
+	if len(importPaths) <= 1 { //offby:skip
+		for _, importPath := range importPaths {
+			indices := byPkg[importPath]
+			pkgPoints := make([]CheckPoint, len(indices))
+			for rank, idx := range indices {
+				points[idx].CheckID = rank + 1
+				pkgPoints[rank] = points[idx]
+			}
+			pkg, err := e.instrumentPackage(importPath, pkgPoints)
+			if err != nil {
+				CleanupInstrumented(result)
+				return nil, fmt.Errorf("instrument %s: %w", importPath, err)
+			}
+			for rank, idx := range indices {
+				points[idx] = pkg.Checks[rank]
+			}
+			result[importPath] = pkg
+		}
+		return result, nil
+	}
+
+	pkgsOut := make([]*InstrumentedPackage, len(importPaths))
+	errs := make([]error, len(importPaths))
+	sem := make(chan struct{}, min(len(importPaths), max(1, runtime.NumCPU())))
+	var wg sync.WaitGroup
+	for pkgIdx, importPath := range importPaths {
 		indices := byPkg[importPath]
 		pkgPoints := make([]CheckPoint, len(indices))
 		for rank, idx := range indices {
 			points[idx].CheckID = rank + 1
 			pkgPoints[rank] = points[idx]
 		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(i int, imp string, pts []CheckPoint) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			pkg, err := e.instrumentPackage(imp, pts)
+			if err != nil {
+				errs[i] = fmt.Errorf("instrument %s: %w", imp, err)
+				return
+			}
+			pkgsOut[i] = pkg
+		}(pkgIdx, importPath, pkgPoints)
+	}
+	wg.Wait()
 
-		pkg, err := e.instrumentPackage(importPath, pkgPoints)
-		if err != nil {
-			CleanupInstrumented(result)
-			return nil, fmt.Errorf("instrument %s: %w", importPath, err)
+	var firstErr error
+	for i, imp := range importPaths {
+		if pkgsOut[i] != nil {
+			result[imp] = pkgsOut[i]
 		}
-		for rank, idx := range indices {
+		if errs[i] != nil && firstErr == nil {
+			firstErr = errs[i]
+		}
+	}
+	if firstErr != nil {
+		CleanupInstrumented(result)
+		return nil, firstErr
+	}
+	for i, imp := range importPaths {
+		pkg := pkgsOut[i]
+		for rank, idx := range byPkg[imp] {
 			points[idx] = pkg.Checks[rank]
 		}
-		result[importPath] = pkg
 	}
 
 	return result, nil
@@ -160,10 +229,16 @@ func (e *Engine) instrumentPackage(importPath string, points []CheckPoint) (_ *I
 		return nil, err
 	}
 
+	var validTests map[string]bool
+	if meta, ok := e.pkgMeta[importPath]; ok && meta.hasTests {
+		validTests = DiscoverValidTests(meta.dir, meta.testGoFiles, meta.xtestGoFiles)
+	}
+
 	return &InstrumentedPackage{
 		ImportPath:  importPath,
 		Dir:         pkgDir,
 		Checks:      points,
+		ValidTests:  validTests,
 		TempDir:     tempDir,
 		OverlayPath: overlayPath,
 	}, nil
@@ -406,6 +481,14 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 	b.WriteString("\t_offby_flip_count     _offby_atomic.Uint32\n")
 	b.WriteString("\t_offby_flip_mu        _offby_sync.Mutex\n")
 	b.WriteString("\t_offby_flip_seen      map[string]bool\n")
+	b.WriteString("\t_offby_tests_fp       *_offby_os.File\n")
+	b.WriteString("\t_offby_test_mu        _offby_sync.Mutex\n")
+	b.WriteString("\t_offby_test_seen      map[string]bool\n")
+	fmt.Fprintf(&b, "\t_offby_test_state     [%d]_offby_atomic.Uint32\n", maxID+1)
+	fmt.Fprintf(&b, "\t_offby_test_calls     [%d]_offby_atomic.Uint32\n", maxID+1)
+	fmt.Fprintf(&b, "\t_offby_last_stack     [%d]_offby_atomic.Uint64\n", maxID+1)
+	b.WriteString("\t_offby_sites_fp       *_offby_os.File\n")
+	b.WriteString("\t_offby_sites_mu       _offby_sync.Mutex\n")
 	b.WriteString("\t_offby_once           _offby_sync.Once\n")
 	b.WriteString(")\n\n")
 	b.WriteString("func init() {\n")
@@ -440,6 +523,16 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 	b.WriteString("\t\t\t\t} else {\n")
 	b.WriteString("\t\t\t\t\t_ = f.Close()\n")
 	b.WriteString("\t\t\t\t}\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t\tif tp := _offby_os.Getenv(\"OFFBY_TESTS_FILE\"); tp != \"\" && _offby_pkg_ok(\"OFFBY_HIT_PKG\") {\n")
+	b.WriteString("\t\t\tif tf, terr := _offby_os.OpenFile(tp, _offby_os.O_WRONLY|_offby_os.O_CREATE|_offby_os.O_APPEND, 0600); terr == nil {\n")
+	b.WriteString("\t\t\t\t_offby_tests_fp = tf\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t\tif sp := _offby_os.Getenv(\"OFFBY_SITES_FILE\"); sp != \"\" && _offby_pkg_ok(\"OFFBY_HIT_PKG\") {\n")
+	b.WriteString("\t\t\tif sf, serr := _offby_os.OpenFile(sp, _offby_os.O_WRONLY|_offby_os.O_CREATE|_offby_os.O_APPEND, 0600); serr == nil {\n")
+	b.WriteString("\t\t\t\t_offby_sites_fp = sf\n")
 	b.WriteString("\t\t\t}\n")
 	b.WriteString("\t\t}\n")
 	b.WriteString("\t})\n")
@@ -571,9 +664,173 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 	b.WriteString("\tif _offby_hit_file != nil {\n")
 	b.WriteString("\t\t_offby_record_call(id)\n")
 	b.WriteString("\t\t_offby_mark_bits(id, _offby_f_reached)\n")
+	b.WriteString("\t\t_offby_record_test(id)\n")
 	b.WriteString("\t} else if _offby_active != 0 {\n")
 	b.WriteString("\t\t_offby_check_loop(id)\n")
 	b.WriteString("\t}\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _offby_has_closure_prefix(s string) bool {\n")
+	b.WriteString("\tfor _, p := range []string{\"func\", \"gowrap\", \"deferwrap\"} {\n")
+	b.WriteString("\t\tif len(s) > len(p) && s[:len(p)] == p && s[len(p)] >= '0' && s[len(p)] <= '9' {\n")
+	b.WriteString("\t\t\treturn true\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\treturn false\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _offby_extract_top_test_sym(fn string) string {\n")
+	b.WriteString("\tfor i := len(fn) - 1; i >= 0; i-- {\n")
+	b.WriteString("\t\tif fn[i] == '/' {\n")
+	b.WriteString("\t\t\tfn = fn[i+1:]\n")
+	b.WriteString("\t\t\tbreak\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tdot := -1\n")
+	b.WriteString("\tfor i := 0; i < len(fn); i++ {\n")
+	b.WriteString("\t\tif fn[i] == '.' {\n")
+	b.WriteString("\t\t\tdot = i\n")
+	b.WriteString("\t\t\tbreak\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif dot < 0 {\n")
+	b.WriteString("\t\treturn \"\"\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tsym := fn[dot+1:]\n")
+	b.WriteString("\tif !_offby_is_test_sym(sym) {\n")
+	b.WriteString("\t\treturn \"\"\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tfor j := 0; j < len(sym); j++ {\n")
+	b.WriteString("\t\tif sym[j] == '.' {\n")
+	b.WriteString("\t\t\tif !_offby_has_closure_prefix(sym[j+1:]) {\n")
+	b.WriteString("\t\t\t\treturn \"\"\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t\tsym = sym[:j]\n")
+	b.WriteString("\t\t\tbreak\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tfor j := 0; j < len(sym); j++ {\n")
+	b.WriteString("\t\tif sym[j] == '-' {\n")
+	b.WriteString("\t\t\tif len(sym)-j > 6 && sym[j:j+6] == \"-range\" {\n")
+	b.WriteString("\t\t\t\tsym = sym[:j]\n")
+	b.WriteString("\t\t\t\tbreak\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t\treturn \"\"\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif sym == \"TestMain\" || (len(sym) >= 9 && sym[:9] == \"Benchmark\") {\n")
+	b.WriteString("\t\treturn \"\"\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\treturn sym\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _offby_root_test_from_pcs(pcs []uintptr, truncated bool) string {\n")
+	b.WriteString("\tif len(pcs) == 0 {\n")
+	b.WriteString("\t\treturn \"\"\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tframes := _offby_runtime.CallersFrames(pcs)\n")
+	b.WriteString("\troot := \"\"\n")
+	b.WriteString("\tsawRunner := false\n")
+	b.WriteString("\tfor {\n")
+	b.WriteString("\t\tf, more := frames.Next()\n")
+	b.WriteString("\t\tif len(f.Function) >= 8 && f.Function[:8] == \"testing.\" {\n")
+	b.WriteString("\t\t\tsawRunner = true\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t\tif len(f.File) >= 8 && f.File[len(f.File)-8:] == \"_test.go\" {\n")
+	b.WriteString("\t\t\tif sym := _offby_extract_top_test_sym(f.Function); sym != \"\" {\n")
+	b.WriteString("\t\t\t\troot = sym\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t\tif !more {\n")
+	b.WriteString("\t\t\tbreak\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif truncated && !sawRunner {\n")
+	b.WriteString("\t\treturn \"\"\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\treturn root\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _offby_mark_test_wildcard(id int) {\n")
+	b.WriteString("\tconst wildcard = ^uint32(0)\n")
+	b.WriteString("\t_offby_test_mu.Lock()\n")
+	b.WriteString("\tdefer _offby_test_mu.Unlock()\n")
+	b.WriteString("\tif _offby_test_state[id].Load() == wildcard {\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\t_offby_test_state[id].Store(wildcard)\n")
+	b.WriteString("\tif _offby_tests_fp != nil {\n")
+	b.WriteString("\t\t_, _ = _offby_tests_fp.WriteString(_offby_strconv.Itoa(id) + \"\\t*\\n\")\n")
+	b.WriteString("\t}\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _offby_record_test(id int) {\n")
+	b.WriteString("\tif _offby_tests_fp == nil || id <= 0 || id >= len(_offby_test_state) {\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tconst wildcard = ^uint32(0)\n")
+	b.WriteString("\tif _offby_test_state[id].Load() == wildcard {\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif _offby_test_calls[id].Add(1) > 4096 {\n")
+	b.WriteString("\t\t_offby_mark_test_wildcard(id)\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tvar pcs [64]uintptr\n")
+	b.WriteString("\tn := _offby_runtime.Callers(3, pcs[:])\n")
+	b.WriteString("\tif n == 0 {\n")
+	b.WriteString("\t\t_offby_mark_test_wildcard(id)\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\th := uint64(14695981039346656037)\n")
+	b.WriteString("\tfor i := 0; i < n; i++ {\n")
+	b.WriteString("\t\th ^= uint64(pcs[i])\n")
+	b.WriteString("\t\th *= 1099511628211\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif h == 0 {\n")
+	b.WriteString("\t\th = 1\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif _offby_last_stack[id].Load() == h {\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tvar sym string\n")
+	b.WriteString("\tif n < len(pcs) {\n")
+	b.WriteString("\t\tsym = _offby_root_test_from_pcs(pcs[:n], false)\n")
+	b.WriteString("\t} else {\n")
+	b.WriteString("\t\tsym = _offby_root_test_from_pcs(pcs[:n], true)\n")
+	b.WriteString("\t\tif sym == \"\" {\n")
+	b.WriteString("\t\t\tvar deep [256]uintptr\n")
+	b.WriteString("\t\t\tdn := _offby_runtime.Callers(3, deep[:])\n")
+	b.WriteString("\t\t\tsym = _offby_root_test_from_pcs(deep[:dn], dn == len(deep))\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif sym == \"\" {\n")
+	b.WriteString("\t\t_offby_mark_test_wildcard(id)\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tentry := _offby_strconv.Itoa(id) + \"\\t\" + sym\n")
+	b.WriteString("\t_offby_test_mu.Lock()\n")
+	b.WriteString("\tdefer _offby_test_mu.Unlock()\n")
+	b.WriteString("\tif _offby_test_state[id].Load() == wildcard {\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif _offby_test_seen == nil {\n")
+	b.WriteString("\t\t_offby_test_seen = make(map[string]bool, 32)\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif _offby_test_seen[entry] {\n")
+	b.WriteString("\t\t_offby_last_stack[id].Store(h)\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tcnt := _offby_test_state[id].Load() + 1\n")
+	fmt.Fprintf(&b, "\tif cnt > %d {\n", MaxRoutedTests)
+	b.WriteString("\t\t_offby_test_state[id].Store(wildcard)\n")
+	b.WriteString("\t\t_, _ = _offby_tests_fp.WriteString(_offby_strconv.Itoa(id) + \"\\t*\\n\")\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\t_offby_test_seen[entry] = true\n")
+	b.WriteString("\t_offby_test_state[id].Store(cnt)\n")
+	b.WriteString("\t_, _ = _offby_tests_fp.WriteString(entry + \"\\n\")\n")
+	b.WriteString("\t_offby_last_stack[id].Store(h)\n")
 	b.WriteString("}\n\n")
 
 	b.WriteString("func _offby_is_test_sym(sym string) bool {\n")
@@ -684,6 +941,7 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 	b.WriteString("\t\tbits := _offby_f_reached\n")
 	b.WriteString("\t\tif eq {\n")
 	b.WriteString("\t\t\tbits |= _offby_f_boundary\n")
+	b.WriteString("\t\t\t_offby_record_test(id)\n")
 	b.WriteString("\t\t}\n")
 	b.WriteString("\t\t_offby_mark_bits(id, bits)\n")
 	b.WriteString("\t} else if _offby_active != 0 {\n")
@@ -770,6 +1028,19 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 		b.WriteString("\t_offby_put_str(buf[:], 87, s.gtBStr)\n")
 		b.WriteString("\t_offby_write_at(buf[:], int64(8+(id-1)*192+8))\n")
 		b.WriteString("}\n\n")
+		b.WriteString("func _offby_record_site(id int, kind string) {\n")
+		b.WriteString("\tif _offby_sites_fp == nil {\n")
+		b.WriteString("\t\treturn\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\ttestName, file, line := _offby_caller_test()\n")
+		b.WriteString("\tif testName == \"\" && (file == \"\" || line <= 0) {\n")
+		b.WriteString("\t\treturn\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\trec := _offby_strconv.Itoa(id) + \"\\t\" + kind + \"\\t\" + testName + \"\\t\" + file + \"\\t\" + _offby_strconv.Itoa(line) + \"\\n\"\n")
+		b.WriteString("\t_offby_sites_mu.Lock()\n")
+		b.WriteString("\t_, _ = _offby_sites_fp.WriteString(rec)\n")
+		b.WriteString("\t_offby_sites_mu.Unlock()\n")
+		b.WriteString("}\n\n")
 		b.WriteString("func _offby_record_cmp[T _offby_ordered](id int, a, b T) {\n")
 		b.WriteString("\tif _offby_hit_file == nil || id <= 0 || id >= len(_offby_flags) {\n")
 		b.WriteString("\t\treturn\n")
@@ -780,6 +1051,7 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 		b.WriteString("\t\tif flags&_offby_f_boundary == 0 {\n")
 		b.WriteString("\t\t\t_offby_mark_bits(id, _offby_f_reached|_offby_f_boundary)\n")
 		b.WriteString("\t\t}\n")
+		b.WriteString("\t\t_offby_record_test(id)\n")
 		b.WriteString("\t\treturn\n")
 		b.WriteString("\t}\n")
 		b.WriteString("\tif flags&_offby_f_boundary != 0 {\n")
@@ -805,10 +1077,14 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 		b.WriteString("\t\treturn\n")
 		b.WriteString("\t}\n")
 		b.WriteString("\tbits := _offby_f_reached\n")
+		b.WriteString("\tsiteKind := \"\"\n")
 		b.WriteString("\tif !s.hasFirst {\n")
 		b.WriteString("\t\ts.hasFirst = true\n")
 		b.WriteString("\t\ts.firstA = a\n")
 		b.WriteString("\t\ts.firstB = b\n")
+		b.WriteString("\t\tif !isLT && !isGT {\n")
+		b.WriteString("\t\t\tsiteKind = \"0\"\n")
+		b.WriteString("\t\t}\n")
 		b.WriteString("\t} else {\n")
 		b.WriteString("\t\tif prevA, ok := s.firstA.(T); !ok || prevA != a {\n")
 		b.WriteString("\t\t\tbits |= _offby_f_vary_lhs\n")
@@ -837,6 +1113,7 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 		b.WriteString("\t\t\ts.ltBStr = _offby_format_val(b)\n")
 		b.WriteString("\t\t\t_offby_writes[id].Add(1)\n")
 		b.WriteString("\t\t\tsampleDirty = true\n")
+		b.WriteString("\t\t\tsiteKind = \"1\"\n")
 		b.WriteString("\t\t}\n")
 		b.WriteString("\t} else if isGT {\n")
 		b.WriteString("\t\tbits |= _offby_f_gt\n")
@@ -856,11 +1133,15 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 		b.WriteString("\t\t\ts.gtBStr = _offby_format_val(b)\n")
 		b.WriteString("\t\t\t_offby_writes[id].Add(1)\n")
 		b.WriteString("\t\t\tsampleDirty = true\n")
+		b.WriteString("\t\t\tsiteKind = \"2\"\n")
 		b.WriteString("\t\t}\n")
 		b.WriteString("\t}\n")
 		b.WriteString("\t_offby_mark_bits(id, bits)\n")
 		b.WriteString("\tif sampleDirty {\n")
 		b.WriteString("\t\t_offby_flush_samples(id, s)\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tif siteKind != \"\" {\n")
+		b.WriteString("\t\t_offby_record_site(id, siteKind)\n")
 		b.WriteString("\t}\n")
 		b.WriteString("}\n\n")
 		b.WriteString("func _offby_record_cmp_flip[T _offby_ordered](orig bool, a T) {\n")
@@ -901,6 +1182,10 @@ func (e *Engine) BuildTestBinary(ctx context.Context, pkg *InstrumentedPackage) 
 }
 
 func (e *Engine) buildTestBinary(ctx context.Context, pkg *InstrumentedPackage, buildProcs int) error {
+	if meta, known := e.pkgMeta[pkg.ImportPath]; known && !meta.hasTests && !meta.hasCgo {
+		pkg.NoTests = true
+		return nil
+	}
 	binPath := filepath.Join(pkg.TempDir, "pkg.test")
 	target := pkg.ImportPath
 	var dir string
@@ -939,7 +1224,18 @@ func (e *Engine) BuildTestBinaries(ctx context.Context, pkgs map[string]*Instrum
 	if workers < 1 {
 		return fmt.Errorf("build workers must be positive")
 	}
-	buildProcs := max(1, workers/max(1, len(pkgs)))
+	buildable := 0
+	for _, pkg := range pkgs {
+		if meta, known := e.pkgMeta[pkg.ImportPath]; known && !meta.hasTests && !meta.hasCgo {
+			pkg.NoTests = true
+			continue
+		}
+		buildable++
+	}
+	if buildable == 0 {
+		return ctx.Err()
+	}
+	buildProcs := max(1, workers/buildable)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	sem := make(chan struct{}, workers)
