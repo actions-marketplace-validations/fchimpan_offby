@@ -250,6 +250,56 @@ func TestRunSerializesSharedPackageFixtures(t *testing.T) {
 	if s.Total != 2 || s.Gaps != 2 || s.Passed != 0 {
 		t.Fatalf("false detection from fixture conflict: %+v", s)
 	}
+
+	// Also verify active checks that actually execute and flip before/after an
+	// exclusive lockfile under -workers 4 do not suffer false kills.
+	t.Run("active_flipped_checks_with_shared_lockfile", func(t *testing.T) {
+		dir2 := t.TempDir()
+		writeFiles(t, dir2, map[string]string{
+			"go.mod": "module fixtureactive\ngo 1.24.0\n",
+			"lib.go": `package fixtureactive
+func A(n int) bool { return n >= 0 }
+func B(n int) bool { return n <= 0 }
+func C(n int) bool { return n == 0 }
+func D(n int) bool { return n != 1 }
+`,
+			"lib_test.go": `package fixtureactive
+import (
+	"os"
+	"testing"
+	"time"
+)
+func TestSharedFixtureActive(t *testing.T) {
+	_ = A(0)
+	_ = B(0)
+	f, err := os.OpenFile("fixture.lock", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	defer os.Remove("fixture.lock")
+	time.Sleep(40 * time.Millisecond)
+	_ = C(0)
+	if !D(0) {
+		t.Fatal("D(0) must be true")
+	}
+}
+`,
+		})
+		chdir(t, dir2)
+		var out2, diag2 bytes.Buffer
+		err2 := Run(context.Background(), []string{"-count=1", "-json", "-workers", "4", "./..."}, &out2, &diag2)
+		if !errors.Is(err2, ErrGapsFound) {
+			t.Fatalf("want ErrGapsFound, got %v: %s", err2, &diag2)
+		}
+		var s2 report.JSONSummary
+		if err := json.Unmarshal(out2.Bytes(), &s2); err != nil {
+			t.Fatal(err)
+		}
+		if s2.Total != 4 || s2.Gaps != 3 || s2.Passed != 1 {
+			t.Fatalf("expected 3 weak-assertion gaps and 1 passed check (D), got %+v", s2)
+		}
+	})
 }
 
 func TestPhase1Regressions(t *testing.T) {

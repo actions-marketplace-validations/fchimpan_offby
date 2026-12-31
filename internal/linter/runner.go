@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fchimpan/offby/internal/process"
@@ -155,9 +156,8 @@ func CollectCoverage(pkgs map[string]*InstrumentedPackage) (*CoverageSummary, er
 // RunInstrumented verifies all checks using pre-built test binaries.
 func RunInstrumented(ctx context.Context, pkgs map[string]*InstrumentedPackage, cfg RunnerConfig, progress ProgressFunc) *Summary {
 	type job struct {
-		pkg      *InstrumentedPackage
-		offset   int
-		runnable int
+		pkg    *InstrumentedPackage
+		offset int
 	}
 	var keys []string
 	for key := range pkgs {
@@ -177,14 +177,14 @@ func RunInstrumented(ctx context.Context, pkgs map[string]*InstrumentedPackage, 
 	for ji := range jobs {
 		j := &jobs[ji]
 		for i, pt := range j.pkg.Checks {
-			r := Result{Point: pt, Canceled: true, Boundary: BoundaryFor(j.pkg, pt)}
-			results[j.offset+i] = r
-			if !isZeroExecCheck(j.pkg, r) {
-				j.runnable++
-			}
+			results[j.offset+i] = Result{Point: pt, Canceled: true, Boundary: BoundaryFor(j.pkg, pt)}
 		}
 	}
-	sem := make(chan struct{}, max(1, cfg.Workers))
+	type checkTask struct {
+		pkg *InstrumentedPackage
+		idx int
+	}
+
 	var mu sync.Mutex
 	done := 0
 	report := func(idx int, r Result) {
@@ -197,52 +197,64 @@ func RunInstrumented(ctx context.Context, pkgs map[string]*InstrumentedPackage, 
 		}
 	}
 
-	var execJobs []job
-	for _, j := range jobs {
-		if j.runnable == 0 && ctx.Err() == nil { //offby:skip
+	var tasks []checkTask
+	if ctx.Err() == nil { //offby:skip
+		for _, j := range jobs {
 			for i := range j.pkg.Checks {
 				if ctx.Err() != nil {
 					break
 				}
 				idx := j.offset + i
-				r := runSingleCheck(ctx, j.pkg, results[idx], cfg)
-				results[idx] = r
-				report(idx, r)
+				if isZeroExecCheck(j.pkg, results[idx]) {
+					r := runSingleCheck(ctx, j.pkg, results[idx], cfg)
+					if !r.Passed && !r.TimedOut {
+						j.pkg.hasGap.Store(true)
+					}
+					results[idx] = r
+					report(idx, r)
+					continue
+				}
+				tasks = append(tasks, checkTask{pkg: j.pkg, idx: idx})
 			}
-			continue
 		}
-		execJobs = append(execJobs, j)
 	}
 
-	// Schedule heaviest packages first (Longest Processing Time) to minimize
-	// worker tail stragglers while keeping per-package fixture serialization
-	// and deterministic results[] slice order.
-	slices.SortFunc(execJobs, func(a, b job) int {
-		estA := time.Duration(a.runnable) * max(a.pkg.BaselineDuration, time.Millisecond)
-		estB := time.Duration(b.runnable) * max(b.pkg.BaselineDuration, time.Millisecond)
-		return cmp.Or(cmp.Compare(estB, estA), cmp.Compare(a.pkg.ImportPath, b.pkg.ImportPath))
+	// Schedule checks from slower baseline packages first (Longest Processing Time)
+	// across the global worker pool so single-package and skewed multi-package
+	// repositories utilize all workers while minimizing tail stragglers.
+	slices.SortFunc(tasks, func(a, b checkTask) int {
+		return cmp.Or(
+			cmp.Compare(b.pkg.BaselineDuration, a.pkg.BaselineDuration),
+			cmp.Compare(a.pkg.ImportPath, b.pkg.ImportPath),
+			cmp.Compare(a.idx, b.idx),
+		)
 	})
 
+	numWorkers := min(len(tasks), max(1, cfg.Workers))
+	var nextTask atomic.Int64
 	var wg sync.WaitGroup
-launch:
-	for _, j := range execJobs {
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			break launch
+	for range numWorkers {
+		if ctx.Err() != nil {
+			break
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() { <-sem }()
-			for i := range j.pkg.Checks {
+			for {
 				if ctx.Err() != nil {
 					return
 				}
-				idx := j.offset + i
-				r := runSingleCheck(ctx, j.pkg, results[idx], cfg)
-				results[idx] = r
-				report(idx, r)
+				ti := int(nextTask.Add(1) - 1)
+				if ti >= len(tasks) { //offby:skip
+					return
+				}
+				t := tasks[ti]
+				r := runSingleCheck(ctx, t.pkg, results[t.idx], cfg)
+				if !r.Passed && !r.TimedOut { //offby:skip -- I/O fast-path: packages with gaps/errors/cancels are never saved to cache
+					t.pkg.hasGap.Store(true)
+				}
+				results[t.idx] = r
+				report(t.idx, r)
 			}
 		}()
 	}
@@ -408,6 +420,7 @@ launch:
 			if hitPath != "" {
 				if hitData, rerr := os.ReadFile(hitPath); rerr == nil {
 					p.Reached, p.Baseline = ParseBaselineHits(hitData)
+					p.PkgLoopBound = packageCallBound(p.Baseline)
 				}
 				_ = os.Remove(hitPath)
 			}
@@ -467,6 +480,73 @@ func (p *InstrumentedPackage) routedRunFor(checkID int, userRun string) string {
 	return regex
 }
 
+func (p *InstrumentedPackage) runGuarded(exclusive bool, fn func() (Result, bool)) (Result, bool, bool) {
+	if exclusive || p.serialOnly.Load() {
+		p.execMu.Lock()
+		defer p.execMu.Unlock()
+		res, flipped := fn()
+		return res, flipped, false
+	}
+	p.execMu.RLock()
+	in := p.inFlight.Add(1)
+	s0 := p.startSeq.Add(1)
+	res, flipped := fn()
+	rem := p.inFlight.Add(-1)
+	s1 := p.startSeq.Load()
+	p.execMu.RUnlock()
+	overlapped := in > 1 || rem > 0 || s1 != s0 //offby:skip
+	return res, flipped, overlapped
+}
+
+// looksLikeContentionError reports whether test failure output exhibits OS/DB/port
+// resource-contention signatures that can arise when two test processes of the same
+// package execute concurrently in the same directory.
+func looksLikeContentionError(out string) bool {
+	lower := strings.ToLower(out)
+	for _, sig := range []string{
+		"file exists",
+		"address already in use",
+		"database is locked",
+		"resource temporarily unavailable",
+		"text file busy",
+		"sharing violation",
+		".lock",
+	} {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExecutableKill(res Result) bool {
+	return !res.Canceled && res.Err == nil && !res.TimedOut && res.Passed
+}
+
+func isCleanSurvival(res Result) bool {
+	return !res.Canceled && res.Err == nil && !res.TimedOut && !res.Passed
+}
+
+func execFullSuiteVerified(ctx context.Context, pkg *InstrumentedPackage, r Result, cfg RunnerConfig) Result {
+	res, flipped, overlapped := pkg.runGuarded(false, func() (Result, bool) {
+		return execCheckProcess(ctx, pkg, r, cfg, cfg.Run)
+	})
+	if !overlapped || !isExecutableKill(res) {
+		return res
+	}
+	unflippedKill := !flipped && pkg.Baseline != nil && pkg.TempDir != ""
+	if !unflippedKill && !looksLikeContentionError(res.Output) {
+		return res
+	}
+	retryRes, _, _ := pkg.runGuarded(true, func() (Result, bool) {
+		return execCheckProcess(ctx, pkg, r, cfg, cfg.Run)
+	})
+	if isCleanSurvival(retryRes) {
+		pkg.serialOnly.Store(true)
+	}
+	return retryRes
+}
+
 func runSingleCheck(ctx context.Context, pkg *InstrumentedPackage, r Result, cfg RunnerConfig) Result {
 	pt := r.Point
 	if ctx.Err() != nil {
@@ -495,28 +575,48 @@ func runSingleCheck(ctx context.Context, pkg *InstrumentedPackage, r Result, cfg
 
 	routedRun := pkg.routedRunFor(pt.CheckID, cfg.Run)
 	if routedRun == "" {
-		res, _ := execCheckProcess(ctx, pkg, r, cfg, cfg.Run)
-		return res
+		return execFullSuiteVerified(ctx, pkg, r, cfg)
 	}
 
 	totalStart := time.Now()
-	routedRes, flipped := execCheckProcess(ctx, pkg, r, cfg, routedRun)
+	routedRes, flipped, overlapped := pkg.runGuarded(false, func() (Result, bool) {
+		return execCheckProcess(ctx, pkg, r, cfg, routedRun)
+	})
 	if routedRes.Canceled || routedRes.Err != nil || routedRes.TimedOut {
 		return routedRes
 	}
 	if routedRes.Passed {
 		if flipped {
-			return routedRes
+			if overlapped && looksLikeContentionError(routedRes.Output) {
+				retryRes, retryFlipped, _ := pkg.runGuarded(true, func() (Result, bool) {
+					return execCheckProcess(ctx, pkg, r, cfg, routedRun)
+				})
+				if !isExecutableKill(retryRes) {
+					if isCleanSurvival(retryRes) {
+						pkg.serialOnly.Store(true)
+					} else {
+						return retryRes
+					}
+				} else if retryFlipped {
+					retryRes.Duration = time.Since(totalStart)
+					return retryRes
+				} else {
+					pkg.markRouteBroken(routedRun)
+				}
+			} else {
+				return routedRes
+			}
+		} else if !overlapped {
+			// The narrowed test subset failed in isolation before the active check
+			// ever flipped (e.g., an order-dependent test relying on earlier setup).
+			// Disable this narrowed route and re-verify against the full test suite.
+			pkg.markRouteBroken(routedRun)
 		}
-		// The narrowed test subset failed before the active check ever flipped
-		// (e.g., an order-dependent test relying on earlier package test state).
-		// Disable this narrowed route and re-verify against the full test suite.
-		pkg.markRouteBroken(routedRun)
 	}
 	// Either the narrowed subset passed (confirm against the full suite to avoid
 	// any false-positive [weak-assertion] from cross-test assertions) or the
-	// narrowed subset failed without flipping.
-	fullRes, _ := execCheckProcess(ctx, pkg, r, cfg, cfg.Run)
+	// narrowed subset failed without flipping / under contention.
+	fullRes := execFullSuiteVerified(ctx, pkg, r, cfg)
 	fullRes.Duration = time.Since(totalStart)
 	return fullRes
 }
@@ -530,24 +630,24 @@ func execCheckProcess(ctx context.Context, pkg *InstrumentedPackage, r Result, c
 	defer cancel()
 
 	var testlogPath string
-	if cfg.CollectTestLog && pkg.TempDir != "" {
+	if cfg.CollectTestLog && pkg.TempDir != "" && !pkg.hasGap.Load() {
 		testlogPath = pkg.nextTestLogPath(fmt.Sprintf("check.%d", pt.CheckID))
-		_ = os.Remove(testlogPath)
 	}
 	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithOptions(timeout, cfg.Count, runFilter, cfg.Short, testlogPath)...)
 	cmd.Dir = pkg.Dir
 	var loopPath, flipPath string
 	var loopBound, pkgLoopBound uint64
 	if pkg.TempDir != "" {
-		flipPath = filepath.Join(pkg.TempDir, fmt.Sprintf("flip.%d", pt.CheckID))
-		_ = os.Remove(flipPath)
+		flipPath = pkg.nextScratchPath("flip", pt.CheckID)
 	}
 	if pkg.Baseline != nil && pkg.TempDir != "" {
 		if hit, ok := pkg.Baseline[pt.CheckID]; ok && hit.CallBound > 0 {
 			loopBound = hit.CallBound
-			pkgLoopBound = packageCallBound(pkg.Baseline)
-			loopPath = filepath.Join(pkg.TempDir, fmt.Sprintf("loop.%d", pt.CheckID))
-			_ = os.Remove(loopPath)
+			pkgLoopBound = pkg.PkgLoopBound
+			if pkgLoopBound == 0 { //offby:skip -- memoization fast-path; recomputing packageCallBound yields identical value
+				pkgLoopBound = packageCallBound(pkg.Baseline)
+			}
+			loopPath = pkg.nextScratchPath("loop", pt.CheckID)
 		}
 	}
 	cmd.Env = append(os.Environ(),
@@ -565,7 +665,7 @@ func execCheckProcess(ctx context.Context, pkg *InstrumentedPackage, r Result, c
 	output, err := process.CombinedOutput(cmd, 64<<10)
 	if testlogPath != "" {
 		if logData, rerr := os.ReadFile(testlogPath); rerr == nil {
-			pkg.recordCheckTestLog(logData)
+			pkg.recordCheckTestLog(logData, pt.CheckID)
 		}
 		_ = os.Remove(testlogPath)
 	}
