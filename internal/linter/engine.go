@@ -228,6 +228,17 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]CheckPoint, error) {
 		envCh <- envResult{env: parseGoEnvLines(string(out))}
 	}()
 
+	type impResult struct {
+		exports map[string]string
+		err     error
+	}
+	narrowed := len(activePkgs) < len(e.packages) //offby:skip
+	impCh := make(chan impResult, 1)
+	go func() {
+		exports, err := e.loadExportMap(ctx, activePkgs, narrowed)
+		impCh <- impResult{exports: exports, err: err}
+	}()
+
 	fset := token.NewFileSet()
 	parsed := make(map[string][]*ast.File, len(activePkgs))
 	paths := make(map[*ast.File]string)
@@ -250,10 +261,11 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]CheckPoint, error) {
 			e.sourceCache[path] = src
 		}
 	}
-	imp, err := e.typeImporterFor(ctx, fset, activePkgs, len(activePkgs) < len(e.packages)) //offby:skip
-	if err != nil {
-		return nil, err
+	ir := <-impCh
+	if ir.err != nil {
+		return nil, ir.err
 	}
+	imp := newExportImporter(fset, ir.exports)
 	er := <-envCh
 	if er.err != nil {
 		return nil, er.err
@@ -320,6 +332,14 @@ func (e *Engine) typeImporter(ctx context.Context, fset *token.FileSet) (types.I
 }
 
 func (e *Engine) typeImporterFor(ctx context.Context, fset *token.FileSet, activePkgs []goPackage, narrowed bool) (types.Importer, error) {
+	exports, err := e.loadExportMap(ctx, activePkgs, narrowed)
+	if err != nil {
+		return nil, err
+	}
+	return newExportImporter(fset, exports), nil
+}
+
+func (e *Engine) loadExportMap(ctx context.Context, activePkgs []goPackage, narrowed bool) (map[string]string, error) {
 	hasImports := false
 	canTargetActive := narrowed
 	targetArgs := make([]string, 0, len(activePkgs))
@@ -359,12 +379,16 @@ func (e *Engine) typeImporterFor(ctx context.Context, fset *token.FileSet, activ
 			exports[p.ImportPath] = p.Export
 		}
 	}
+	return exports, nil
+}
+
+func newExportImporter(fset *token.FileSet, exports map[string]string) types.Importer {
 	return importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
 		if exports[path] == "" {
 			return nil, fmt.Errorf("no export data for %s", path)
 		}
 		return os.Open(exports[path])
-	}), nil
+	})
 }
 
 // ResolveTestBuildIDs queries `go list -e -deps -test -export -json` on demand for

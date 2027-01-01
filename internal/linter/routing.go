@@ -13,7 +13,7 @@ import (
 
 // MaxRoutedTests is the maximum number of distinct top-level tests combined into
 // a single narrowed -test.run regular expression for one check point.
-const MaxRoutedTests = 24
+const MaxRoutedTests = 48
 
 // CheckRoute describes the top-level tests observed exercising a check point
 // (or its equality boundary, for ordered comparisons) during VerifyBaseline.

@@ -36,17 +36,26 @@ type InstrumentedPackage struct {
 	ValidTests       map[string]bool     // AST-verified runnable top-level Test*/Fuzz*/Example* functions; nil if unknown
 	CheckRoutes      map[int]CheckRoute  // per-ID baseline test routes from VerifyBaseline; nil if unavailable
 	BaselineDuration time.Duration       // wall-clock duration of VerifyBaseline for this package
+	PkgLoopBound     uint64              // precomputed sum of Baseline CallBounds; 0 if unset
 	TempDir          string
 	OverlayPath      string
 
 	brokenMu     sync.Mutex
 	brokenRoutes map[string]bool
 
-	testLogMu          sync.Mutex
-	hasBaselineTestLog bool
-	hadDeadlineTimeout bool
-	testLogLines       []string
-	testLogSeq         atomic.Uint64
+	execMu     sync.RWMutex
+	serialOnly atomic.Bool
+	inFlight   atomic.Int32
+	startSeq   atomic.Uint64
+	tempSeq    atomic.Uint64
+	hasGap     atomic.Bool
+
+	testLogMu            sync.Mutex
+	hasBaselineTestLog   bool
+	hadDeadlineTimeout   bool
+	baselineTestLogLines []string
+	checkTestLogByID     map[int][]string
+	testLogSeq           atomic.Uint64
 }
 
 func (p *InstrumentedPackage) nextTestLogPath(prefix string) string {
@@ -57,6 +66,14 @@ func (p *InstrumentedPackage) nextTestLogPath(prefix string) string {
 	return filepath.Join(p.TempDir, fmt.Sprintf("%s.%d.testlog", prefix, seq))
 }
 
+func (p *InstrumentedPackage) nextScratchPath(prefix string, checkID int) string {
+	if p.TempDir == "" {
+		return ""
+	}
+	seq := p.tempSeq.Add(1)
+	return filepath.Join(p.TempDir, fmt.Sprintf("%s.%d.%d", prefix, checkID, seq))
+}
+
 func (p *InstrumentedPackage) recordBaselineTestLog(raw []byte) {
 	lines, ok := cache.CanonicalizeProcessTestLog(raw, p.Dir, p.TempDir, true)
 	if !ok {
@@ -65,17 +82,24 @@ func (p *InstrumentedPackage) recordBaselineTestLog(raw []byte) {
 	p.testLogMu.Lock()
 	defer p.testLogMu.Unlock()
 	p.hasBaselineTestLog = true
-	p.testLogLines = append(p.testLogLines, lines...)
+	p.baselineTestLogLines = append(p.baselineTestLogLines, lines...)
 }
 
-func (p *InstrumentedPackage) recordCheckTestLog(raw []byte) {
+func (p *InstrumentedPackage) recordCheckTestLog(raw []byte, checkIDs ...int) {
 	lines, ok := cache.CanonicalizeProcessTestLog(raw, p.Dir, p.TempDir, false)
 	if !ok || len(lines) == 0 {
 		return
 	}
+	checkID := 0
+	if len(checkIDs) > 0 { //offby:skip
+		checkID = checkIDs[0]
+	}
 	p.testLogMu.Lock()
 	defer p.testLogMu.Unlock()
-	p.testLogLines = append(p.testLogLines, lines...)
+	if p.checkTestLogByID == nil {
+		p.checkTestLogByID = make(map[int][]string)
+	}
+	p.checkTestLogByID[checkID] = append(p.checkTestLogByID[checkID], lines...)
 }
 
 func (p *InstrumentedPackage) markDeadlineTimeout() {
@@ -93,7 +117,19 @@ func (p *InstrumentedPackage) MergedTestLog() ([]byte, bool) {
 	if !p.hasBaselineTestLog || p.hadDeadlineTimeout {
 		return nil, false
 	}
-	return cache.FormatTestLog(p.testLogLines), true
+	merged := make([]string, 0, len(p.baselineTestLogLines)+len(p.checkTestLogByID)*2)
+	merged = append(merged, p.baselineTestLogLines...)
+	if len(p.checkTestLogByID) > 0 { //offby:skip
+		ids := make([]int, 0, len(p.checkTestLogByID))
+		for id := range p.checkTestLogByID {
+			ids = append(ids, id)
+		}
+		sort.Ints(ids)
+		for _, id := range ids {
+			merged = append(merged, p.checkTestLogByID[id]...)
+		}
+	}
+	return cache.FormatTestLog(merged), true
 }
 
 func (p *InstrumentedPackage) isRouteBroken(regex string) bool {
@@ -827,7 +863,7 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 	b.WriteString("\tif _offby_test_state[id].Load() == wildcard {\n")
 	b.WriteString("\t\treturn\n")
 	b.WriteString("\t}\n")
-	b.WriteString("\tif _offby_test_calls[id].Add(1) > 4096 {\n")
+	b.WriteString("\tif _offby_test_calls[id].Add(1) > 32768 {\n")
 	b.WriteString("\t\t_offby_mark_test_wildcard(id)\n")
 	b.WriteString("\t\treturn\n")
 	b.WriteString("\t}\n")
@@ -1290,7 +1326,7 @@ func (e *Engine) BuildTestBinaries(ctx context.Context, pkgs map[string]*Instrum
 	if buildable == 0 {
 		return ctx.Err()
 	}
-	buildProcs := max(1, workers/buildable)
+	buildProcs := max(1, (workers+buildable-1)/buildable) //offby:skip
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	sem := make(chan struct{}, workers)

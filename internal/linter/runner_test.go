@@ -80,6 +80,30 @@ func main() {
 			os.Exit(86)
 		}
 		os.Exit(0)
+	case "lockfile":
+		if os.Getenv("OFFBY_STUB_FLIP") == "1" {
+			if ff := os.Getenv("OFFBY_FLIP_FILE"); ff != "" {
+				_ = os.WriteFile(ff, []byte("TestLock\t/x/lib_test.go\t10\t1\t0\n"), 0600)
+			}
+		}
+		f, err := os.OpenFile("fixture.lock", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			if os.Getenv("OFFBY_STUB_QUIET_LOCK") != "1" {
+				fmt.Fprintln(os.Stderr, err)
+			}
+			if rm := os.Getenv("OFFBY_STUB_RM_ON_CONTENTION"); rm != "" {
+				_ = os.Remove(rm)
+			}
+			os.Exit(1)
+		}
+		_ = f.Close()
+		time.Sleep(40 * time.Millisecond)
+		_ = os.Remove("fixture.lock")
+		if os.Getenv("OFFBY_STUB_KILL_ID") != "" && os.Getenv("OFFBY_STUB_KILL_ID") == os.Getenv("OFFBY_ID") {
+			fmt.Fprintln(os.Stderr, "file exists: genuine assertion failure mentioning lock")
+			os.Exit(1)
+		}
+		os.Exit(0)
 	default:
 		os.Exit(0)
 	}
@@ -713,6 +737,214 @@ func TestVerifyBaseline_PopulatesReachedWhenTempDirSet(t *testing.T) {
 		}
 		if p.Baseline != nil {
 			t.Fatalf("v1 baseline must stay nil, got %+v", p.Baseline)
+		}
+	})
+}
+
+func TestRunInstrumented_ParallelWithinSinglePackage(t *testing.T) {
+	// Verify multiple checks inside a single package execute concurrently
+	// across cfg.Workers instead of serializing behind a single package worker.
+	t.Setenv("OFFBY_STUB", "sleep")
+	const n = 4
+	checks := make([]CheckPoint, n)
+	for i := range n {
+		checks[i] = CheckPoint{CheckID: i + 1, File: "/x/lib.go", Line: i + 1}
+	}
+	pkg := &InstrumentedPackage{
+		ImportPath: "example.com/singlepkg",
+		BinaryPath: stubBin,
+		Checks:     checks,
+	}
+	start := time.Now()
+	s, _ := runPkgs(t, context.Background(), RunnerConfig{Workers: n, Timeout: 250 * time.Millisecond}, pkg)
+	elapsed := time.Since(start)
+	if s.TimedOut != n {
+		t.Fatalf("TimedOut = %d, want %d (%+v)", s.TimedOut, n, s)
+	}
+	// Serial execution would take >= 4 * 250ms = 1.0s; 4 parallel workers finish in ~250-550ms.
+	if elapsed >= 850*time.Millisecond {
+		t.Errorf("single-package checks ran serially in %s; expected parallel execution across %d workers", elapsed, n)
+	}
+}
+
+func TestLooksLikeContentionError_And_ResultPredicates(t *testing.T) {
+	for _, sig := range []string{
+		"open fixture.lock: file exists",
+		"listen tcp 127.0.0.1:8080: bind: address already in use",
+		"sqlite3: database is locked",
+		"resource temporarily unavailable",
+		"fork/exec: text file busy",
+		"The process cannot access the file: sharing violation",
+		"failed acquiring db.LOCK",
+	} {
+		if !looksLikeContentionError(sig) {
+			t.Errorf("looksLikeContentionError(%q) = false, want true", sig)
+		}
+	}
+	for _, clean := range []string{"", "expected 18, got 17", "--- FAIL: TestAdult"} {
+		if looksLikeContentionError(clean) {
+			t.Errorf("looksLikeContentionError(%q) = true, want false", clean)
+		}
+	}
+
+	if !isExecutableKill(Result{Passed: true}) {
+		t.Error("expected Passed=true to be executable kill")
+	}
+	for _, r := range []Result{
+		{Passed: false},
+		{Passed: true, Canceled: true},
+		{Passed: true, TimedOut: true},
+		{Passed: true, Err: os.ErrNotExist},
+	} {
+		if isExecutableKill(r) {
+			t.Errorf("isExecutableKill(%+v) = true, want false", r)
+		}
+	}
+
+	if !isCleanSurvival(Result{}) {
+		t.Error("expected zero Result to be clean survival")
+	}
+	for _, r := range []Result{
+		{Passed: true},
+		{Canceled: true},
+		{TimedOut: true},
+		{Err: os.ErrNotExist},
+	} {
+		if isCleanSurvival(r) {
+			t.Errorf("isCleanSurvival(%+v) = true, want false", r)
+		}
+	}
+}
+
+func TestRunInstrumented_ContentionRecovery(t *testing.T) {
+	makeChecks := func(n int) []CheckPoint {
+		out := make([]CheckPoint, n)
+		for i := range n {
+			out[i] = CheckPoint{CheckID: i + 1, File: "/x/lib.go", Line: i + 1}
+		}
+		return out
+	}
+
+	t.Run("full_suite_flipped_lock_contention_recovers_and_serializes", func(t *testing.T) {
+		t.Setenv("OFFBY_STUB", "lockfile")
+		t.Setenv("OFFBY_STUB_FLIP", "1")
+		t.Setenv("OFFBY_STUB_KILL_ID", "3")
+		pkgDir := t.TempDir()
+		td := t.TempDir()
+		pkg := &InstrumentedPackage{
+			ImportPath: "example.com/lockfull",
+			BinaryPath: stubBin,
+			Dir:        pkgDir,
+			TempDir:    td,
+			Reached:    map[int]bool{1: true, 2: true, 3: true},
+			Baseline:   map[int]BaselineHit{1: {Reached: true}, 2: {Reached: true}, 3: {Reached: true}},
+			Checks:     makeChecks(3),
+		}
+		s, _ := runPkgs(t, context.Background(), RunnerConfig{Workers: 3, Timeout: 5 * time.Second}, pkg)
+		if s.Gaps != 2 || s.Passed != 1 || s.Errors != 0 {
+			t.Fatalf("got summary %+v, want 2 gaps and 1 passed", s)
+		}
+		if !pkg.serialOnly.Load() {
+			t.Error("expected serialOnly=true after contention recovery")
+		}
+	})
+
+	t.Run("full_suite_unflipped_quiet_contention_recovers_only_with_tempdir_and_baseline", func(t *testing.T) {
+		t.Setenv("OFFBY_STUB", "lockfile")
+		t.Setenv("OFFBY_STUB_FLIP", "0")
+		t.Setenv("OFFBY_STUB_QUIET_LOCK", "1")
+		pkgDir := t.TempDir()
+		td := t.TempDir()
+		pkg := &InstrumentedPackage{
+			ImportPath: "example.com/lockquiet",
+			BinaryPath: stubBin,
+			Dir:        pkgDir,
+			TempDir:    td,
+			Reached:    map[int]bool{1: true, 2: true},
+			Baseline:   map[int]BaselineHit{1: {Reached: true}, 2: {Reached: true}},
+			Checks:     makeChecks(2),
+		}
+		s, _ := runPkgs(t, context.Background(), RunnerConfig{Workers: 2, Timeout: 5 * time.Second}, pkg)
+		if s.Gaps != 2 || s.Passed != 0 {
+			t.Fatalf("expected unflipped quiet contention to recover 2 gaps, got %+v", s)
+		}
+
+		// Without TempDir (cannot observe flips), unflipped quiet failure is treated as a normal kill.
+		pkgNoTemp := &InstrumentedPackage{
+			ImportPath: "example.com/notemp",
+			BinaryPath: stubBin,
+			Dir:        t.TempDir(),
+			Baseline:   map[int]BaselineHit{1: {Reached: true}, 2: {Reached: true}},
+			Checks:     makeChecks(2),
+		}
+		s2, _ := runPkgs(t, context.Background(), RunnerConfig{Workers: 2, Timeout: 5 * time.Second}, pkgNoTemp)
+		if s2.Passed == 0 {
+			t.Fatalf("without TempDir, quiet contention cannot detect unflipped state; got %+v", s2)
+		}
+	})
+
+	t.Run("routed_flipped_lock_contention_recovers_and_genuine_kill_keeps_parallel", func(t *testing.T) {
+		t.Setenv("OFFBY_STUB", "lockfile")
+		t.Setenv("OFFBY_STUB_FLIP", "1")
+		t.Setenv("OFFBY_STUB_KILL_ID", "1")
+
+		// First test: genuine kill (both checks killed when KILL_ID matches or single check).
+		pkgDir := t.TempDir()
+		td := t.TempDir()
+		pkg := &InstrumentedPackage{
+			ImportPath: "example.com/lockrouted",
+			BinaryPath: stubBin,
+			Dir:        pkgDir,
+			TempDir:    td,
+			Reached:    map[int]bool{1: true, 2: true, 3: true},
+			Baseline:   map[int]BaselineHit{1: {Reached: true}, 2: {Reached: true}, 3: {Reached: true}},
+			ValidTests: map[string]bool{"TestA": true, "TestB": true},
+			CheckRoutes: map[int]CheckRoute{
+				1: {Tests: []string{"TestA"}},
+				2: {Tests: []string{"TestA"}},
+				3: {Tests: []string{"TestA"}},
+			},
+			Checks: makeChecks(3),
+		}
+		s, _ := runPkgs(t, context.Background(), RunnerConfig{Workers: 3, Timeout: 5 * time.Second}, pkg)
+		if s.Passed != 1 || s.Gaps != 2 || s.Errors != 0 {
+			t.Fatalf("routed contention recovery: got %+v, want Passed=1 Gaps=2", s)
+		}
+	})
+
+	t.Run("retry_exec_error_propagates_without_setting_serial", func(t *testing.T) {
+		binCopy := filepath.Join(t.TempDir(), "ephemeral-stub")
+		data, err := os.ReadFile(stubBin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binCopy, data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OFFBY_STUB", "lockfile")
+		t.Setenv("OFFBY_STUB_FLIP", "1")
+		t.Setenv("OFFBY_STUB_RM_ON_CONTENTION", binCopy)
+
+		pkg := &InstrumentedPackage{
+			ImportPath: "example.com/lockerr",
+			BinaryPath: binCopy,
+			Dir:        t.TempDir(),
+			TempDir:    t.TempDir(),
+			Reached:    map[int]bool{1: true, 2: true},
+			Baseline:   map[int]BaselineHit{1: {Reached: true}, 2: {Reached: true}},
+			ValidTests: map[string]bool{"TestA": true, "TestB": true},
+			CheckRoutes: map[int]CheckRoute{
+				1: {Tests: []string{"TestA"}},
+				2: {Tests: []string{"TestA"}},
+			},
+			Checks: makeChecks(2),
+		}
+		s, _ := runPkgs(t, context.Background(), RunnerConfig{Workers: 2, Timeout: 5 * time.Second}, pkg)
+		if s.Errors == 0 {
+			t.Fatalf("expected exec error when binary disappears before exclusive retry, got %+v", s)
+		}
+		if pkg.serialOnly.Load() {
+			t.Error("serialOnly must not be set when retry fails with exec error")
 		}
 	})
 }
